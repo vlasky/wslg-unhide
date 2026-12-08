@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# wslg-unhide: bring back WSLg windows that vanished from the Windows taskbar after sleep,
+# lid close, undocking or a display change.
+#
+# Cause (WSLg weston, rdprail backend): when the RDP client (msrdc.exe) disconnects, weston
+# frees every window's RAIL state; when it reconnects, it recreates windows only for views in
+# visible layers. A window that is minimized at that moment sits in the shell's minimized layer,
+# so it gets no RDP window: no taskbar button, and no way to restore it from Windows.
+#
+# This attaches gdb to weston in the WSLg system distro, recreates the RDP window for each such
+# surface and unminimizes it. Struct offsets are derived from the weston-mirror source at the
+# running commit (read from /mnt/wslg/versions.txt), cached per commit, and checked against the
+# running binary's machine code before anything is changed.
+#
+# Usage: wslg-unhide [--dry-run]
+#   --dry-run   list stranded windows, change nothing
+#
+# Needs (in your distro, only the first time per weston build): git, gcc, gdb, wayland-scanner,
+# pkg-config and the wayland-server, pixman-1 and xkbcommon headers. Installs gdb in the WSLg
+# system distro with tdnf if it is missing (that distro is reset by `wsl --shutdown`).
+
+set -euo pipefail
+
+here=$(dirname "$(readlink -f "$0")")
+dry_run=0
+case "${1:-}" in
+    --dry-run) dry_run=1 ;;
+    "") ;;
+    -h | --help)
+        sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+    *)
+        echo "wslg-unhide: unknown option '$1' (try --help)" >&2
+        exit 2
+        ;;
+esac
+
+die() {
+    echo "wslg-unhide: $*" >&2
+    exit 1
+}
+
+[[ -r /mnt/wslg/versions.txt ]] || die "not running under WSLg (/mnt/wslg/versions.txt missing)"
+commit=$(awk '$1 == "weston:" { print $2 }' /mnt/wslg/versions.txt)
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "cannot read the weston commit from /mnt/wslg/versions.txt"
+
+# keyed by weston commit and by the field list, so extracting a new field rebuilds the cache
+fields=$(sha256sum "$here/gen_offsets_gdb.py" | cut -c1-12)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/wslg-unhide/$commit-$fields"
+offsets="$cache/offsets.json"
+
+build_offsets() {
+    local tool src build cflags
+    for tool in git gcc gdb wayland-scanner; do
+        command -v "$tool" >/dev/null || die "'$tool' is needed to derive struct offsets for weston $commit"
+    done
+    if pkg-config --exists wayland-server pixman-1 xkbcommon 2>/dev/null; then
+        cflags=$(pkg-config --cflags wayland-server pixman-1 xkbcommon)
+    elif command -v brew >/dev/null; then
+        local p
+        p=$(brew --prefix)
+        cflags="-I$p/include -I$p/include/pixman-1"
+    else
+        die "wayland-server, pixman-1 and xkbcommon headers not found (apt install libwayland-dev libpixman-1-dev libxkbcommon-dev)"
+    fi
+
+    echo "wslg-unhide: deriving struct offsets for weston ${commit:0:7} (first run for this build)..." >&2
+    src="$cache/src"
+    build="$cache/build"
+    rm -rf "$src" "$build"
+    mkdir -p "$src" "$build/freerdp"
+    git -C "$src" init -q
+    git -C "$src" fetch -q --depth 1 https://github.com/microsoft/weston-mirror.git "$commit"
+    git -C "$src" checkout -q FETCH_HEAD
+
+    wayland-scanner server-header "$src/protocol/weston-rdprail-shell.xml" \
+        "$build/weston-rdprail-shell-server-protocol.h"
+    # shell.c needs only these from config.h; the struct layouts do not depend on them
+    printf '#define _GNU_SOURCE 1\n#define BUILD_ID "x"\n#define LIBWESTON_MODULEDIR ""\n#define MODULEDIR ""\n#define DATADIR ""\n#define LIBEXECDIR ""\n#define BINDIR ""\n' \
+        >"$build/config.h"
+    # backend-rdp.h includes freerdp.h for one pointer type; shell.c's structs use no FreeRDP types
+    printf 'typedef struct rdpMonitor rdpMonitor;\ntypedef int BOOL;\ntypedef unsigned int UINT;\ntypedef unsigned int UINT32;\ntypedef unsigned short UINT16;\n' \
+        >"$build/freerdp/freerdp.h"
+    # shellcheck disable=SC2086 # cflags is a list of -I flags
+    gcc -g -O0 -fno-eliminate-unused-debug-types -c "$src/rdprail-shell/shell.c" -o "$build/shell.o" \
+        -I"$build" -I"$src" -I"$src/include" -I"$src/libweston" $cflags
+    gdb -q -batch -nx "$build/shell.o" -ex "set \$out_path = \"$offsets.tmp\"" -x "$here/gen_offsets_gdb.py"
+    mv "$offsets.tmp" "$offsets"
+    rm -rf "$src" "$build"
+}
+
+[[ -s "$offsets" ]] || build_offsets
+
+# Run a script as root in the WSLg system distro. wsl.exe re-parses its arguments through a
+# shell, so only a path is passed; cd / avoids the "Failed to translate" warning for Linux paths.
+in_system_distro() {
+    (cd /mnt/c 2>/dev/null || cd /; wsl.exe --system -u root -- sh "$1")
+}
+
+# one run at a time: two gdbs cannot attach to weston together
+lock=/mnt/wslg/runtime-dir/wslg-unhide.lock
+mkdir "$lock" 2>/dev/null || die "another wslg-unhide is running (or remove $lock if it is stale)"
+work=$(mktemp -d /mnt/wslg/runtime-dir/wslg-unhide.XXXXXX)
+trap 'rm -rf "$work"; rmdir "$lock"' EXIT
+cp "$here/wslg_unhide_gdb.py" "$offsets" "$work/"
+# unwindonsignal: if a function called from gdb faults, gdb unwinds the call instead of leaving
+# weston with the fault pending, which detaching would then deliver.
+cat >"$work/run.sh" <<EOF
+fail() { echo "ERROR: \$*" >"$work/out.txt"; exit 1; }
+command -v gdb >/dev/null || tdnf install -y -q gdb >/dev/null || fail "cannot install gdb with tdnf"
+set -- \$(pidof weston)
+[ \$# -eq 1 ] || fail "expected one weston process, found \$#"
+gdb -q -batch -nx -p "\$1" \\
+    -ex 'set unwindonsignal on' \\
+    -ex 'set unwind-on-terminating-exception on' \\
+    -ex 'set \$dry_run = $dry_run' \\
+    -ex 'set \$out_path = "$work/out.txt"' \\
+    -ex 'set \$offsets_path = "$work/offsets.json"' \\
+    -x "$work/wslg_unhide_gdb.py" >"$work/gdb.log" 2>&1
+EOF
+
+# weston must be idle in its event loop when gdb attaches; if it was busy, attach again
+for attempt in 1 2 3 4 5; do
+    rm -f "$work/out.txt"
+    in_system_distro "$work/run.sh" || true
+    if [[ ! -s "$work/out.txt" ]]; then
+        [[ -s "$work/gdb.log" ]] && tail -20 "$work/gdb.log" >&2
+        die "gdb produced no report"
+    fi
+    grep -q '^RETRY:' "$work/out.txt" || break
+    if [[ $attempt -lt 5 ]]; then sleep 0.5; fi
+done
+cat "$work/out.txt"
+! grep -qE '^(ERROR|FAILED|RETRY):' "$work/out.txt"
