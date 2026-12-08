@@ -79,6 +79,7 @@ All Linux GUI windows freeze for a second or two while `gdb` is attached.
 - Reproduced by minimising the window and then forcing a reconnect by killing the WSLg
   `msrdc.exe`; the window was stranded, and `wslg-unhide` restored it. The same calls, made by hand
   in `gdb`, recovered a window stranded by undocking and closing the lid overnight.
+- After the restore, maximising, restoring and resizing the window from Windows worked normally.
 - Not tested: X11 (Xwayland) apps, other Wayland apps, windows with subsurfaces or child
   windows, several stranded windows at once, and the retry path when Weston is busy.
 
