@@ -98,9 +98,14 @@ All Linux GUI windows freeze for a second or two while `gdb` is attached.
   (917,1080)-(2837,2280)), which is why the tool now moves such windows first. A later run of
   the same steps did not reproduce it: the window was minimised on the Windows side, but Weston
   did not have it minimised, so the reconnect recreated it as a normal window and the tool had
-  nothing to do. So the code that moves a window off a removed monitor has not yet run in a
-  real test.
-- Not tested: moving a window off a removed monitor, X11 (Xwayland) apps, other Wayland apps,
+  nothing to do.
+- Tested the code that moves a window back onto a monitor by recreating the off-screen case
+  directly: with Chrome minimised and only the laptop screen connected, its view was moved to
+  (218,68) with gdb and a reconnect forced. The tool reported the window off every monitor,
+  moved it to (1397,1380), and restored it; Windows placed it at (320,200) on the laptop
+  screen (the same position, scaled), and it responded to clicks.
+- Not tested: a real undock that leaves a minimised window off-screen (the case above was
+  recreated by hand), X11 (Xwayland) apps, other Wayland apps,
   windows with subsurfaces or popups, several stranded windows at once, and the retry path
   when Weston is busy.
 
