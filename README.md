@@ -37,10 +37,11 @@ visible windows: it recreates the window for the surface and its subsurfaces
 (`rdp_rail_create_window`) and requests its icon. It then unminimises the window through the
 shell (`shell_backend_request_window_restore`). The window comes back restored, not minimised.
 
-If the window's monitor was removed while it was minimised (undocking), Weston leaves its
-surface pointing at the destroyed output, because outputs are reassigned only for visible
-views. The tool first moves such a window onto the first remaining monitor, as the shell does
-for visible windows, so that it is not recreated on a monitor that no longer exists. Popups
+If the window's monitor was removed while it was minimised (undocking), Weston leaves it where
+it was, because it repositions only visible windows, and its surface may still point at the
+destroyed output. Restored as it is, such a window is off every monitor: it has a taskbar
+button but cannot be reached. The tool first moves it onto the first remaining monitor, as the
+shell does for visible windows, so that it comes back somewhere you can see and click it. Popups
 and other child views in the minimised layer are left alone: they come back with their
 window.
 
@@ -56,7 +57,7 @@ Safeguards:
   example, a load from the register holding the surface argument, or a store of a known
   constant). The two offsets that are 0 cannot be checked that way; instead, each surface is
   cross-checked through libwayland before anything is called on it. In testing, changing any
-  one of the 24 offsets made the tool refuse to run. These checks make a wrong offset after a
+  one of the 26 offsets made the tool refuse to run. These checks make a wrong offset after a
   WSL update very unlikely to go unnoticed, but they are not a proof.
 - Functions are resolved within their own library and called by address, because some names
   exist in more than one of Weston's libraries.
@@ -93,8 +94,11 @@ All Linux GUI windows freeze for a second or two while `gdb` is attached.
   in `gdb`, recovered a window stranded by undocking and closing the lid overnight.
 - After the restore, maximising, restoring and resizing the window from Windows worked normally.
 - Also restored a window after undocking and forcing a reconnect, with only the laptop screen
-  left. In that test the window's output survived the undock, so the code that moves a window
-  off a removed monitor did not run.
+  left. That window came back off-screen (Weston had it at (218,68); the only monitor covered
+  (917,1080)-(2837,2280)), which is why the tool now moves such windows first. A later run of
+  the same steps did not reproduce it: Windows itself restored the window onto the laptop
+  screen when the dock was removed. So the code that moves a window off a removed monitor has
+  not yet run in a real test.
 - Not tested: moving a window off a removed monitor, X11 (Xwayland) apps, other Wayland apps,
   windows with subsurfaces or popups, several stranded windows at once, and the retry path
   when Weston is busy.

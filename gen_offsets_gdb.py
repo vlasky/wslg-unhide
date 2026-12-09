@@ -23,6 +23,8 @@ FIELDS = [
     ("weston_subsurface", "parent_link"),
     ("weston_view", "surface"),
     ("weston_view", "layer_link"),
+    ("weston_view", "geometry.x"),
+    ("weston_view", "geometry.y"),
     ("shell_surface", "shell"),
     ("desktop_shell", "minimized_layer.view_list"),
     ("weston_surface_rail_state", "window_id"),

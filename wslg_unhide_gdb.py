@@ -39,6 +39,8 @@ SUBSURFACE_SURFACE = OFF["weston_subsurface.surface"]
 SUBSURFACE_PARENT_LINK = OFF["weston_subsurface.parent_link"]
 VIEW_SURFACE = OFF["weston_view.surface"]
 VIEW_LAYER_LINK = OFF["weston_view.layer_link"]
+VIEW_GEOMETRY_X = OFF["weston_view.geometry.x"]
+VIEW_GEOMETRY_Y = OFF["weston_view.geometry.y"]
 SHSURF_SHELL = OFF["shell_surface.shell"]
 SHELL_MINIMIZED_VIEW_LIST = OFF["desktop_shell.minimized_layer.view_list"]
 RAIL_WINDOW_ID = OFF["weston_surface_rail_state.window_id"]
@@ -84,6 +86,10 @@ def u32(addr):
 
 def i32(addr):
     return ev(f"*(int*){addr}")
+
+
+def f32(addr):
+    return float(gdb.parse_and_eval(f"*(float*){addr}"))
 
 
 def u8(addr):
@@ -245,6 +251,10 @@ def verify_offsets():
             "&compositor->output_list": rf"lea\s+{o['weston_compositor.output_list']}\(%rdi\)",
             "container_of(output->link)": rf"lea\s+-{o['weston_output.link']}\(%",
         },
+        "weston_view_set_position": {  # view in %rdi, x in %xmm0, y in %xmm1
+            "view->geometry.x == x": rf"ucomiss\s+{o['weston_view.geometry.x']}\(%rdi\),%xmm0",
+            "view->geometry.y == y": rf"ucomiss\s+{o['weston_view.geometry.y']}\(%rdi\),%xmm1",
+        },
         "weston_output_move": {  # output in %rdi, x in %esi, y in %edx
             "output->x = x": rf"mov\s+%esi,{o['weston_output.x']}\(%rdi\)",
             "output->y = y": rf"mov\s+%edx,{o['weston_output.y']}\(%rdi\)",
@@ -339,25 +349,45 @@ def outputs(compositor):
     return [node - OUTPUT_LINK for node in wl_list(compositor + COMPOSITOR_OUTPUT_LIST)]
 
 
+def on_live_output(view, live):
+    """True if the view's position is inside one of the live outputs, the same test the
+    shell's shell_reposition_view_on_output_change() makes for visible views."""
+    x = f32(view + VIEW_GEOMETRY_X)
+    y = f32(view + VIEW_GEOMETRY_Y)
+    for out in live:
+        ox, oy = i32(out + OUTPUT_X), i32(out + OUTPUT_Y)
+        if ox <= x < ox + i32(out + OUTPUT_WIDTH) and oy <= y < oy + i32(
+            out + OUTPUT_HEIGHT
+        ):
+            return True
+    return False
+
+
 def rehome(view, surf, compositor):
-    """Give surf a live output if its output was destroyed (e.g. a monitor removed by
-    undocking while minimized: weston reassigns outputs only for views in view_list).
-    Does what the shell's handle_output_destroy() does for visible views: move the view to
-    the first output, then update its transform, which reassigns the output.
+    """Move the view onto a live output if its monitor was removed while it was minimized
+    (undocking). Weston repositions and reassigns outputs only for visible views, so a
+    minimized view keeps a position on the removed monitor, and its surface may keep a
+    pointer to the destroyed output. Does what the shell does for visible views: move the
+    view to the first output, then update its transform, which reassigns the output.
     Returns False if no live output can be assigned."""
     live = outputs(compositor)
-    if ptr(surf + SURFACE_OUTPUT) in live:
-        return True
     if not live:
         return False
+    if ptr(surf + SURFACE_OUTPUT) in live and on_live_output(view, live):
+        return True
     first = live[0]
     x = i32(first + OUTPUT_X) + i32(first + OUTPUT_WIDTH) // 4
     y = i32(first + OUTPUT_Y) + i32(first + OUTPUT_HEIGHT) // 4
+    old = f"({f32(view + VIEW_GEOMETRY_X):.0f},{f32(view + VIEW_GEOMETRY_Y):.0f})"
     addr = ADDR["weston_view_set_position"]
     run(f"call ((void(*)(unsigned long, float, float)){addr})({view}, {x}.0, {y}.0)")
     call("weston_view_update_transform", view)
-    log.append(f"surface={surf:#x}: its output was gone, moved to ({x},{y})")
-    return ptr(surf + SURFACE_OUTPUT) in outputs(compositor)
+    log.append(
+        f"surface={surf:#x}: was at {old}, off every monitor; moved to ({x},{y})"
+    )
+    return ptr(surf + SURFACE_OUTPUT) in outputs(compositor) and on_live_output(
+        view, live
+    )
 
 
 def needs_window(surf):
@@ -468,7 +498,9 @@ def main():
             restored += 1
             continue
         if not rehome(view, surf, compositor):
-            log.append(f"FAILED: surface={surf:#x}: no live output to move it to")
+            log.append(
+                f"FAILED: surface={surf:#x}: could not move it onto a live monitor"
+            )
             continue
         window_id = create_windows(surf)
         if not window_id:
