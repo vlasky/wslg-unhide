@@ -6,9 +6,11 @@
 # which excludes the shell's minimized_layer. Such windows end up with no RDP window, so
 # they have no taskbar button and cannot be restored from Windows.
 #
-# For each stranded window this does what rdp_rail_sync_window_status() would have done
-# (rdp_rail_create_window for the surface and its subsurfaces, plus an icon request), then
-# unminimizes it through the shell (shell_backend_request_window_restore).
+# For each stranded window this gives it a live output if its monitor was removed, does what
+# rdp_rail_sync_window_status() would have done (rdp_rail_create_window for the surface and
+# its subsurfaces, plus an icon request), then unminimizes it through the shell
+# (shell_backend_request_window_restore). Child views in the minimized layer (popups) are
+# left alone; they come back with their window.
 #
 # Struct offsets come from a JSON file that the wrapper derives from the weston source at the
 # running commit. verify_offsets() checks them against the operands in the running binary's
@@ -43,6 +45,13 @@ RAIL_WINDOW_ID = OFF["weston_surface_rail_state.window_id"]
 RAIL_SHOWSTATE = OFF["weston_surface_rail_state.showState"]
 RAIL_SHOWSTATE_REQUESTED = OFF["weston_surface_rail_state.showState_requested"]
 RAIL_ERROR = OFF["weston_surface_rail_state.error"]
+SURFACE_OUTPUT = OFF["weston_surface.output"]
+COMPOSITOR_OUTPUT_LIST = OFF["weston_compositor.output_list"]
+OUTPUT_LINK = OFF["weston_output.link"]
+OUTPUT_X = OFF["weston_output.x"]
+OUTPUT_Y = OFF["weston_output.y"]
+OUTPUT_WIDTH = OFF["weston_output.width"]
+OUTPUT_HEIGHT = OFF["weston_output.height"]
 DISPLAY_RUN = (
     0x8  # struct wl_display.run (libwayland-server), checked in verify_offsets()
 )
@@ -110,6 +119,11 @@ FUNCS = {
     "weston_surface_is_desktop_surface": "desktop",
     "weston_compositor_wake": "weston",
     "weston_compositor_damage_all": "weston",
+    "weston_compositor_schedule_repaint": "weston",
+    "weston_output_move": "weston",
+    "weston_output_set_position.part": "weston",
+    "weston_view_set_position": "weston",
+    "weston_view_update_transform": "weston",
     "wl_display_run": "wayland",
     "wl_display_get_client_list": "wayland",
     "wl_client_from_link": "wayland",
@@ -216,6 +230,9 @@ def verify_offsets():
                 rf"mov\s+%eax,{o['weston_surface_rail_state.window_id']}\(%"
             ),
             "rail_state->error = true": rf"movb\s+\$0x1,{o['weston_surface_rail_state.error']}\(%",
+            "surface->output (to to_client_coordinate)": (
+                rf"mov\s+{o['weston_surface.output']}\(%\w+\),%rsi"
+            ),
         },
         "rdp_rail_sync_window_status": {
             "&surface->subsurface_list": rf"lea\s+{o['weston_surface.subsurface_list']}\(%\w+\),%",
@@ -223,6 +240,18 @@ def verify_offsets():
             "sub->surface (to create_window)": (
                 rf"mov\s+{o['weston_subsurface.surface']}\(%\w+\),%rsi"
             ),
+        },
+        "weston_compositor_schedule_repaint": {  # compositor in %rdi
+            "&compositor->output_list": rf"lea\s+{o['weston_compositor.output_list']}\(%rdi\)",
+            "container_of(output->link)": rf"lea\s+-{o['weston_output.link']}\(%",
+        },
+        "weston_output_move": {  # output in %rdi, x in %esi, y in %edx
+            "output->x = x": rf"mov\s+%esi,{o['weston_output.x']}\(%rdi\)",
+            "output->y = y": rf"mov\s+%edx,{o['weston_output.y']}\(%rdi\)",
+        },
+        "weston_output_set_position.part": {  # region init: width, height are args 4, 5
+            "output->width": rf"mov\s+{o['weston_output.width']}\(%\w+\),%ecx",
+            "output->height": rf"mov\s+{o['weston_output.height']}\(%\w+\),%r8d",
         },
         "wl_display_run": {
             "display kept in %rbx": r"mov\s+%rdi,%rbx",
@@ -293,11 +322,42 @@ def checked_surface(surf, compositor):
     return cstr(ev(fn("wl_resource_get_class", "unsigned long", res))) == "wl_surface"
 
 
+def minimized_views(shell):
+    """(view, surface) pairs in the shell's minimized layer."""
+    pairs = []
+    for node in wl_list(shell + SHELL_MINIMIZED_VIEW_LIST):
+        view = node - VIEW_LAYER_LINK
+        pairs.append((view, ptr(view + VIEW_SURFACE)))
+    return pairs
+
+
 def minimized_surfaces(shell):
-    return [
-        ptr(node - VIEW_LAYER_LINK + VIEW_SURFACE)
-        for node in wl_list(shell + SHELL_MINIMIZED_VIEW_LIST)
-    ]
+    return [surf for _, surf in minimized_views(shell)]
+
+
+def outputs(compositor):
+    return [node - OUTPUT_LINK for node in wl_list(compositor + COMPOSITOR_OUTPUT_LIST)]
+
+
+def rehome(view, surf, compositor):
+    """Give surf a live output if its output was destroyed (e.g. a monitor removed by
+    undocking while minimized: weston reassigns outputs only for views in view_list).
+    Does what the shell's handle_output_destroy() does for visible views: move the view to
+    the first output, then update its transform, which reassigns the output.
+    Returns False if no live output can be assigned."""
+    live = outputs(compositor)
+    if ptr(surf + SURFACE_OUTPUT) in live:
+        return True
+    if not live:
+        return False
+    first = live[0]
+    x = i32(first + OUTPUT_X) + i32(first + OUTPUT_WIDTH) // 4
+    y = i32(first + OUTPUT_Y) + i32(first + OUTPUT_HEIGHT) // 4
+    addr = ADDR["weston_view_set_position"]
+    run(f"call ((void(*)(unsigned long, float, float)){addr})({view}, {x}.0, {y}.0)")
+    call("weston_view_update_transform", view)
+    log.append(f"surface={surf:#x}: its output was gone, moved to ({x},{y})")
+    return ptr(surf + SURFACE_OUTPUT) in outputs(compositor)
 
 
 def needs_window(surf):
@@ -364,7 +424,7 @@ def main():
     todo = []
     buf = ev(fn("malloc", "unsigned long", 16))
     try:
-        for surf in minimized_surfaces(shell):
+        for view, surf in minimized_views(shell):
             if not checked_surface(surf, compositor):
                 raise RuntimeError(
                     f"minimized layer entry {surf:#x} is not a valid surface"
@@ -377,7 +437,10 @@ def main():
             size = f"{i32(surf + SURFACE_WIDTH)}x{i32(surf + SURFACE_HEIGHT)}"
             state = classify(surf)
             desc = f"surface={surf:#x} pid={pid} role={role} size={size}"
-            if state == "ok":
+            if not ev(fn("get_shell_surface", "unsigned long", surf)):
+                # a popup or other child view, moved here with its parent window
+                log.append(f"child view, comes back with its window: {desc}")
+            elif state == "ok":
                 log.append(f"minimized, has taskbar window (ok): {desc}")
             elif state == "failed":
                 log.append(
@@ -385,7 +448,7 @@ def main():
                 )
             else:
                 log.append(f"{state.upper()}: {desc}")
-                todo.append(surf)
+                todo.append((view, surf))
     finally:
         call("free", buf)
 
@@ -397,12 +460,15 @@ def main():
         return
 
     restored = 0
-    for surf in todo:
+    for view, surf in todo:
         if surf not in minimized_surfaces(shell):
             log.append(
                 f"surface={surf:#x}: already restored (child of a restored window)"
             )
             restored += 1
+            continue
+        if not rehome(view, surf, compositor):
+            log.append(f"FAILED: surface={surf:#x}: no live output to move it to")
             continue
         window_id = create_windows(surf)
         if not window_id:
