@@ -12,21 +12,25 @@
 # running commit (read from /mnt/wslg/versions.txt), cached per commit, and checked against the
 # running binary's machine code before anything is changed.
 #
-# Usage: wslg-unhide [--dry-run | --clean]
-#   --dry-run   list stranded windows, change nothing
+# Usage: wslg-unhide [--dry-run | --wake | --clean]
+#   --dry-run   list stranded and stuck windows, change nothing
+#   --wake      wake visible windows that ignore input because weston dropped their activation
+#               configure (seen with Chrome after maximise, minimise, restore; microsoft/wslg#1539)
 #   --clean     delete the cached struct offsets (rebuilt on the next run); entries for older
 #               weston builds are also deleted automatically whenever a new one is built
 #
 # Needs (in your distro, only the first time per weston build): git, gcc, gdb, wayland-scanner,
-# pkg-config and the wayland-server, pixman-1 and xkbcommon headers. Installs gdb in the WSLg
+# pkg-config, wayland-protocols and the wayland-server, pixman-1 and xkbcommon headers. Installs gdb in the WSLg
 # system distro with tdnf if it is missing (that distro is reset by `wsl --shutdown`).
 
 set -euo pipefail
 
 here=$(dirname "$(readlink -f "$0")")
 dry_run=0
+wake=0
 case "${1:-}" in
     --dry-run) dry_run=1 ;;
+    --wake) wake=1 ;;
     --clean)
         root="${XDG_CACHE_HOME:-$HOME/.cache}/wslg-unhide"
         [[ -d "$root" ]] && rm -rf "$root" && echo "wslg-unhide: deleted $root"
@@ -34,7 +38,7 @@ case "${1:-}" in
         ;;
     "") ;;
     -h | --help)
-        sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *)
@@ -62,6 +66,14 @@ build_offsets() {
     for tool in git gcc gdb wayland-scanner; do
         command -v "$tool" >/dev/null || die "'$tool' is needed to derive struct offsets for weston $commit"
     done
+    local protocols
+    if protocols=$(pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null) && [[ -n "$protocols" ]]; then
+        :
+    elif command -v brew >/dev/null && [[ -d "$(brew --prefix wayland-protocols 2>/dev/null)/share/wayland-protocols" ]]; then
+        protocols="$(brew --prefix wayland-protocols)/share/wayland-protocols"
+    else
+        die "wayland-protocols not found (apt install wayland-protocols)"
+    fi
     if pkg-config --exists wayland-server pixman-1 xkbcommon 2>/dev/null; then
         cflags=$(pkg-config --cflags wayland-server pixman-1 xkbcommon)
     elif command -v brew >/dev/null; then
@@ -83,16 +95,25 @@ build_offsets() {
 
     wayland-scanner server-header "$src/protocol/weston-rdprail-shell.xml" \
         "$build/weston-rdprail-shell-server-protocol.h"
+    # only libweston-desktop's own structs are read from xdg-shell.c; they do not depend on the
+    # protocol version
+    wayland-scanner server-header "$protocols/stable/xdg-shell/xdg-shell.xml" \
+        "$build/xdg-shell-server-protocol.h"
     # shell.c needs only these from config.h; the struct layouts do not depend on them
     printf '#define _GNU_SOURCE 1\n#define BUILD_ID "x"\n#define LIBWESTON_MODULEDIR ""\n#define MODULEDIR ""\n#define DATADIR ""\n#define LIBEXECDIR ""\n#define BINDIR ""\n' \
         >"$build/config.h"
     # backend-rdp.h includes freerdp.h for one pointer type; shell.c's structs use no FreeRDP types
     printf 'typedef struct rdpMonitor rdpMonitor;\ntypedef int BOOL;\ntypedef unsigned int UINT;\ntypedef unsigned int UINT32;\ntypedef unsigned short UINT16;\n' \
         >"$build/freerdp/freerdp.h"
-    # shellcheck disable=SC2086 # cflags is a list of -I flags
-    gcc -g -O0 -fno-eliminate-unused-debug-types -c "$src/rdprail-shell/shell.c" -o "$build/shell.o" \
-        -I"$build" -I"$src" -I"$src/include" -I"$src/libweston" $cflags
-    gdb -q -batch -nx "$build/shell.o" -ex "set \$out_path = \"$offsets.tmp\"" -x "$here/gen_offsets_gdb.py"
+    local f
+    for f in rdprail-shell/shell.c libweston-desktop/surface.c libweston-desktop/xdg-shell.c; do
+        # shellcheck disable=SC2086 # cflags is a list of -I flags
+        gcc -g -O0 -fno-eliminate-unused-debug-types -c "$src/$f" -o "$build/$(basename "$f" .c).o" \
+            -I"$build" -I"$src" -I"$src/include" -I"$src/libweston" -I"$src/libweston-desktop" $cflags
+    done
+    gdb -q -batch -nx "$build/shell.o" \
+        -ex "add-symbol-file $build/surface.o 0" -ex "add-symbol-file $build/xdg-shell.o 0" \
+        -ex "set \$out_path = \"$offsets.tmp\"" -x "$here/gen_offsets_gdb.py" >/dev/null
     mv "$offsets.tmp" "$offsets"
     rm -rf "$src" "$build"
     # keep only the entry for the running build
@@ -124,6 +145,7 @@ gdb -q -batch -nx -p "\$1" \\
     -ex 'set unwindonsignal on' \\
     -ex 'set unwind-on-terminating-exception on' \\
     -ex 'set \$dry_run = $dry_run' \\
+    -ex 'set \$wake = $wake' \\
     -ex 'set \$out_path = "$work/out.txt"' \\
     -ex 'set \$offsets_path = "$work/offsets.json"' \\
     -x "$work/wslg_unhide_gdb.py" >"$work/gdb.log" 2>&1

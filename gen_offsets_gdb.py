@@ -1,5 +1,7 @@
-# Runs inside gdb on shell.o compiled with -g from weston-mirror's rdprail-shell/shell.c.
-# Writes the struct offsets wslg_unhide_gdb.py needs as JSON to $out_path.
+# Runs inside gdb on objects compiled with -g from weston-mirror: rdprail-shell/shell.c, plus
+# libweston-desktop/surface.c and xdg-shell.c (loaded with add-symbol-file) for the private
+# libweston-desktop structs. Writes the struct offsets wslg_unhide_gdb.py needs as JSON to
+# $out_path.
 import json
 
 import gdb
@@ -31,6 +33,21 @@ FIELDS = [
     ("weston_surface_rail_state", "showState"),
     ("weston_surface_rail_state", "showState_requested"),
     ("weston_surface_rail_state", "error"),
+    # visible windows (--wake)
+    ("weston_compositor", "view_list"),
+    ("weston_view", "link"),
+    # libweston-desktop private structs (--wake)
+    ("weston_desktop_surface", "implementation"),
+    ("weston_desktop_surface", "implementation_data"),
+    ("weston_desktop_surface_implementation", "set_activated"),
+    ("weston_desktop_surface_implementation", "committed"),
+    ("weston_desktop_surface_implementation", "get_activated"),
+    ("weston_desktop_xdg_toplevel", "base.configure_list"),
+    ("weston_desktop_xdg_toplevel", "pending.state.activated"),
+    ("weston_desktop_xdg_toplevel", "next.state"),
+    ("weston_desktop_xdg_toplevel", "next.state.activated"),
+    ("weston_desktop_xdg_toplevel", "current.state"),
+    ("weston_desktop_xdg_toplevel", "current.state.activated"),
 ]
 
 offsets = {}

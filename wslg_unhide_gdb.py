@@ -54,6 +54,19 @@ OUTPUT_X = OFF["weston_output.x"]
 OUTPUT_Y = OFF["weston_output.y"]
 OUTPUT_WIDTH = OFF["weston_output.width"]
 OUTPUT_HEIGHT = OFF["weston_output.height"]
+COMPOSITOR_VIEW_LIST = OFF["weston_compositor.view_list"]
+VIEW_LINK = OFF["weston_view.link"]
+DS_IMPL = OFF["weston_desktop_surface.implementation"]
+DS_IMPL_DATA = OFF["weston_desktop_surface.implementation_data"]
+IMPL_SET_ACTIVATED = OFF["weston_desktop_surface_implementation.set_activated"]
+IMPL_COMMITTED = OFF["weston_desktop_surface_implementation.committed"]
+IMPL_GET_ACTIVATED = OFF["weston_desktop_surface_implementation.get_activated"]
+TL_CONFIGURE_LIST = OFF["weston_desktop_xdg_toplevel.base.configure_list"]
+TL_PENDING_ACTIVATED = OFF["weston_desktop_xdg_toplevel.pending.state.activated"]
+TL_NEXT_STATE = OFF["weston_desktop_xdg_toplevel.next.state"]
+TL_NEXT_ACTIVATED = OFF["weston_desktop_xdg_toplevel.next.state.activated"]
+TL_CURRENT_STATE = OFF["weston_desktop_xdg_toplevel.current.state"]
+TL_CURRENT_ACTIVATED = OFF["weston_desktop_xdg_toplevel.current.state.activated"]
 DISPLAY_RUN = (
     0x8  # struct wl_display.run (libwayland-server), checked in verify_offsets()
 )
@@ -64,6 +77,7 @@ MAX_OBJECT_ID = 400  # object ids probed per client when looking for a desktop s
 MAX_LIST = 10000
 
 dry_run = int(gdb.parse_and_eval("$dry_run")) != 0
+wake = int(gdb.parse_and_eval("$wake")) != 0
 out_path = gdb.parse_and_eval("$out_path").string()
 log = []
 
@@ -130,6 +144,9 @@ FUNCS = {
     "weston_output_set_position.part": "weston",
     "weston_view_set_position": "weston",
     "weston_view_update_transform": "weston",
+    "weston_surface_get_desktop_surface": "desktop",
+    "weston_desktop_surface_get_activated": "desktop",
+    "weston_desktop_surface_set_activated": "desktop",
     "wl_display_run": "wayland",
     "wl_display_get_client_list": "wayland",
     "wl_client_from_link": "wayland",
@@ -241,6 +258,8 @@ def verify_offsets():
             ),
         },
         "rdp_rail_sync_window_status": {
+            "&compositor->view_list": rf"lea\s+{o['weston_compositor.view_list']}\(%rdi\),%",
+            "container_of(view->link)": rf"lea\s+-{o['weston_view.link']}\(%rax\)",
             "&surface->subsurface_list": rf"lea\s+{o['weston_surface.subsurface_list']}\(%\w+\),%",
             "container_of(parent_link)": rf"lea\s+-{o['weston_subsurface.parent_link']}\(%",
             "sub->surface (to create_window)": (
@@ -262,6 +281,22 @@ def verify_offsets():
         "weston_output_set_position.part": {  # region init: width, height are args 4, 5
             "output->width": rf"mov\s+{o['weston_output.width']}\(%\w+\),%ecx",
             "output->height": rf"mov\s+{o['weston_output.height']}\(%\w+\),%r8d",
+        },
+        "weston_desktop_surface_get_activated": {  # desktop surface in %rdi
+            "dsurface->implementation": rf"mov\s+{o['weston_desktop_surface.implementation']}\(%rdi\),%rax",
+            "implementation->get_activated": (
+                rf"mov\s+{o['weston_desktop_surface_implementation.get_activated']}\(%rax\),%rax"
+            ),
+            "dsurface->implementation_data (to callee)": (
+                rf"mov\s+{o['weston_desktop_surface.implementation_data']}\(%rdi\),%rsi"
+            ),
+        },
+        "weston_desktop_surface_set_activated": {
+            "implementation->set_activated": (
+                r"mov\s+\(%rax\),%rax"
+                if IMPL_SET_ACTIVATED == 0
+                else rf"mov\s+{o['weston_desktop_surface_implementation.set_activated']}\(%rax\),%rax"
+            ),
         },
         "wl_display_run": {
             "display kept in %rbx": r"mov\s+%rdi,%rbx",
@@ -390,6 +425,106 @@ def rehome(view, surf, compositor):
     )
 
 
+IMPL_CHECKED = {}
+
+
+def disassemble(addr):
+    return gdb.execute(f"disassemble {addr}", to_string=True)
+
+
+def is_xdg_toplevel_impl(impl):
+    """True if impl is the xdg-shell (stable) toplevel implementation whose struct offsets we
+    derived. Checks the functions this window actually uses, so a legacy xdg-shell-v6 window
+    (same function names, different struct) is rejected rather than misread."""
+    if impl in IMPL_CHECKED:
+        return IMPL_CHECKED[impl]
+    ok = False
+    get_act = ptr(impl + IMPL_GET_ACTIVATED)
+    set_act = ptr(impl + IMPL_SET_ACTIVATED)
+    committed = ptr(impl + IMPL_COMMITTED)
+    if get_act and set_act and committed:
+        asm_set = disassemble(set_act)
+        jump = re.search(r"jmp\s+(0x[0-9a-f]+) <", asm_set)
+        asm_sched = disassemble(int(jump.group(1), 16)) if jump else ""
+        asm_commit = disassemble(committed)
+        ok = bool(
+            re.search(
+                rf"movzbl\s+{TL_CURRENT_ACTIVATED:#x}\(%rsi\),%eax",
+                disassemble(get_act),
+            )
+            and re.search(rf"mov\s+%dl,{TL_PENDING_ACTIVATED:#x}\(%rsi\)", asm_set)
+            and re.search(rf"lea\s+{TL_CONFIGURE_LIST:#x}\(%r\w+\),%rdi", asm_sched)
+            and re.search(rf"mov\s+{TL_NEXT_STATE:#x}\(%r\w+\),%eax", asm_commit)
+            and re.search(rf"mov\s+%eax,{TL_CURRENT_STATE:#x}\(%r\w+\)", asm_commit)
+            and TL_NEXT_ACTIVATED - TL_NEXT_STATE
+            == TL_CURRENT_ACTIVATED - TL_CURRENT_STATE
+        )
+    IMPL_CHECKED[impl] = ok
+    if not ok:
+        log.append(
+            f"note: skipped windows with desktop-surface implementation {impl:#x}: not the "
+            "xdg-shell toplevel layout this tool knows (offsets do not match its code)"
+        )
+    return ok
+
+
+def visible_surfaces(compositor):
+    seen = []
+    for node in wl_list(compositor + COMPOSITOR_VIEW_LIST):
+        surf = ptr(node - VIEW_LINK + VIEW_SURFACE)
+        if surf not in seen:
+            seen.append(surf)
+    return seen
+
+
+def stuck_activation(surf, compositor):
+    """For a visible top-level window, return (desktop_surface, toplevel) if weston will drop its
+    activation configures (microsoft/wslg#1539): no configure is outstanding, and the client has
+    acked an activation state (next) that it has not committed (current). weston compares new
+    states with the stale current one, so activating the window again is judged unnecessary and
+    the client never hears of it."""
+    if not checked_surface(surf, compositor):
+        return None
+    if i32(surf + SURFACE_WIDTH) <= 0 or i32(surf + SURFACE_HEIGHT) <= 0:
+        return None  # nothing to see or click, e.g. the shell's 0x0 focus proxy window
+    if not ev(fn("get_shell_surface", "unsigned long", surf)):
+        return None
+    ds = ev(fn("weston_surface_get_desktop_surface", "unsigned long", surf))
+    if not ds or not is_xdg_toplevel_impl(ptr(ds + DS_IMPL)):
+        return None
+    tl = ptr(ds + DS_IMPL_DATA)
+    head = tl + TL_CONFIGURE_LIST
+    if ptr(head + 8) != head:
+        return None  # a configure is outstanding
+    if u8(tl + TL_NEXT_ACTIVATED) != u8(tl + TL_CURRENT_ACTIVATED):
+        return ds, tl
+    return None
+
+
+def wake_window(ds, tl):
+    """Do what the fix in microsoft/weston-mirror#185 does: make weston compare against the
+    acked state, then let it send the configure the client is missing."""
+    run(
+        f"set var *(unsigned char*){tl + TL_CURRENT_ACTIVATED} = {u8(tl + TL_NEXT_ACTIVATED)}"
+    )
+    # If the window should be active now, this queues the configure the client missed (sent
+    # after detach); otherwise it changes nothing and the next activation gets through.
+    call("weston_desktop_surface_set_activated", ds, u8(tl + TL_PENDING_ACTIVATED))
+    return u8(tl + TL_CURRENT_ACTIVATED) == u8(tl + TL_NEXT_ACTIVATED)
+
+
+def report_stuck(compositor):
+    stuck = []
+    for surf in visible_surfaces(compositor):
+        found = stuck_activation(surf, compositor)
+        if found:
+            stuck.append((surf, *found))
+            log.append(
+                f"STUCK: surface={surf:#x} (weston would drop its activation; --wake fixes it)"
+            )
+    return stuck
+
+
 def needs_window(surf):
     """Same test as rdp_rail_sync_window_status(): no RAIL state or no window id."""
     rail = ptr(surf + SURFACE_BACKEND_STATE)
@@ -450,6 +585,19 @@ def main():
         raise RuntimeError("wl_display_run frame found but display->run != 1")
     shell, compositor = find_shell(display)
     log.append(f"display={display:#x} shell={shell:#x} compositor={compositor:#x}")
+
+    stuck = report_stuck(compositor)
+    if wake:
+        if not stuck:
+            log.append("no stuck windows")
+        for surf, ds, tl in stuck:
+            if wake_window(ds, tl):
+                log.append(f"surface={surf:#x}: woken; clicking it activates it again")
+            else:
+                log.append(
+                    f"FAILED: surface={surf:#x}: could not re-send its configure"
+                )
+        return
 
     todo = []
     buf = ev(fn("malloc", "unsigned long", 16))
