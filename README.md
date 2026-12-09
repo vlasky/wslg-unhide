@@ -61,7 +61,10 @@ Safeguards:
 ```
 wslg-unhide --dry-run   # list stranded windows, change nothing
 wslg-unhide             # restore them
+wslg-unhide --clean     # delete the cached offsets (rebuilt on the next run)
 ```
+
+Cached offsets for older Weston builds are deleted automatically when a new build is cached.
 
 All Linux GUI windows freeze for a second or two while `gdb` is attached.
 

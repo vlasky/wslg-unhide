@@ -12,8 +12,10 @@
 # running commit (read from /mnt/wslg/versions.txt), cached per commit, and checked against the
 # running binary's machine code before anything is changed.
 #
-# Usage: wslg-unhide [--dry-run]
+# Usage: wslg-unhide [--dry-run | --clean]
 #   --dry-run   list stranded windows, change nothing
+#   --clean     delete the cached struct offsets (rebuilt on the next run); entries for older
+#               weston builds are also deleted automatically whenever a new one is built
 #
 # Needs (in your distro, only the first time per weston build): git, gcc, gdb, wayland-scanner,
 # pkg-config and the wayland-server, pixman-1 and xkbcommon headers. Installs gdb in the WSLg
@@ -25,9 +27,14 @@ here=$(dirname "$(readlink -f "$0")")
 dry_run=0
 case "${1:-}" in
     --dry-run) dry_run=1 ;;
+    --clean)
+        root="${XDG_CACHE_HOME:-$HOME/.cache}/wslg-unhide"
+        [[ -d "$root" ]] && rm -rf "$root" && echo "wslg-unhide: deleted $root"
+        exit 0
+        ;;
     "") ;;
     -h | --help)
-        sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *)
@@ -88,6 +95,8 @@ build_offsets() {
     gdb -q -batch -nx "$build/shell.o" -ex "set \$out_path = \"$offsets.tmp\"" -x "$here/gen_offsets_gdb.py"
     mv "$offsets.tmp" "$offsets"
     rm -rf "$src" "$build"
+    # keep only the entry for the running build
+    find "$(dirname "$cache")" -mindepth 1 -maxdepth 1 -type d ! -path "$cache" -exec rm -rf {} +
 }
 
 [[ -s "$offsets" ]] || build_offsets
