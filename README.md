@@ -121,3 +121,8 @@ Weston, Weston is left inside a call frame set up by `gdb` and will probably cra
 couple of seconds.
 
 The restored window may not have keyboard focus until you click it.
+
+Known separate issue: with Chrome on Wayland (`--ozone-platform=wayland`), a window that was
+maximised, minimised and then restored stops responding to clicks, whether it was restored by
+this tool or simply from the taskbar with no reconnect involved. Un-maximising it (right-click
+the title bar, then Restore, or double-click the title bar) makes it respond again.
