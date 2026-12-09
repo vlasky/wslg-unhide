@@ -27,6 +27,8 @@ the Windows-side windows. In the WSLg Weston build (weston-mirror, checked at `a
 The window then has no taskbar button, so Windows cannot restore it, and the shell's own restore
 path returns early because the RAIL state is gone.
 
+Reported upstream as [microsoft/wslg#1538](https://github.com/microsoft/wslg/issues/1538).
+
 ## What the tool does
 
 `wslg-unhide` attaches `gdb` to Weston in the WSLg system distro. For every surface in the
