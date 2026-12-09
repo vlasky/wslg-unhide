@@ -96,9 +96,10 @@ All Linux GUI windows freeze for a second or two while `gdb` is attached.
 - Also restored a window after undocking and forcing a reconnect, with only the laptop screen
   left. That window came back off-screen (Weston had it at (218,68); the only monitor covered
   (917,1080)-(2837,2280)), which is why the tool now moves such windows first. A later run of
-  the same steps did not reproduce it: Windows itself restored the window onto the laptop
-  screen when the dock was removed. So the code that moves a window off a removed monitor has
-  not yet run in a real test.
+  the same steps did not reproduce it: the window was minimised on the Windows side, but Weston
+  did not have it minimised, so the reconnect recreated it as a normal window and the tool had
+  nothing to do. So the code that moves a window off a removed monitor has not yet run in a
+  real test.
 - Not tested: moving a window off a removed monitor, X11 (Xwayland) apps, other Wayland apps,
   windows with subsurfaces or popups, several stranded windows at once, and the retry path
   when Weston is busy.
