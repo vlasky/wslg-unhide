@@ -93,6 +93,7 @@ All Linux GUI windows freeze for a second or two while `gdb` is attached.
   `msrdc.exe`; the window was stranded, and `wslg-unhide` restored it. The same calls, made by hand
   in `gdb`, recovered a window stranded by undocking and closing the lid overnight.
 - After the restore, maximising, restoring and resizing the window from Windows worked normally.
+- A window that was maximised before it was minimised came back maximised.
 - Also restored a window after undocking and forcing a reconnect, with only the laptop screen
   left. That window came back off-screen (Weston had it at (218,68); the only monitor covered
   (917,1080)-(2837,2280)), which is why the tool now moves such windows first. A later run of
